@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 import random
+import re
 
 Engine = Literal["alu", "load", "store", "flow"]
 Instruction = dict[Engine, list[tuple]]
@@ -101,7 +102,7 @@ class Machine:
         debug_info: DebugInfo,
         n_cores: int = 1,
         scratch_size: int = SCRATCH_SIZE,
-        trace: bool = False,
+        trace: bool = True,
         value_trace: dict[Any, int] = {},
     ):
         self.cores = [
@@ -115,6 +116,7 @@ class Machine:
         self.cycle = 0
         self.enable_pause = True
         self.enable_debug = True
+        self.max_scratch_used = 0
         if trace:
             self.setup_trace()
         else:
@@ -147,6 +149,78 @@ class Machine:
         return tuple(
             self.debug_info.scratch_map.get(s, (None, None))[0] or s for s in slot
         )
+
+    def format_slot_name(self, slot):
+        """Format slot for trace display with operation and addresses/inputs."""
+        op = slot[0]
+        rewritten = self.rewrite_slot(slot)
+
+        # Helper to format a value (name if available, otherwise numeric address)
+        def fmt_val(idx):
+            val = rewritten[idx] if idx < len(rewritten) else slot[idx]
+            return str(val)
+
+        # ALU operations: op dest, src1, src2
+        if op in (
+            "+",
+            "-",
+            "*",
+            "//",
+            "cdiv",
+            "^",
+            "&",
+            "|",
+            "<<",
+            ">>",
+            "%",
+            "<",
+            "==",
+        ):
+            if len(slot) == 4:
+                return f"{op} {fmt_val(1)}={fmt_val(2)},{fmt_val(3)}"
+
+        # VALU operations
+        elif op == "vbroadcast":
+            if len(slot) == 3:
+                return f"{op} {fmt_val(1)}←{fmt_val(2)}"
+        elif op == "multiply_add":
+            if len(slot) == 5:
+                return f"{op} {fmt_val(1)}={fmt_val(2)}*{fmt_val(3)}+{fmt_val(4)}"
+        elif op in ("+", "-", "*", "^", "&", "|", "<<", ">>"):
+            if len(slot) == 4:
+                return f"{op} {fmt_val(1)}={fmt_val(2)},{fmt_val(3)}"
+
+        # Load operations
+        elif op == "const":
+            if len(slot) == 3:
+                return f"{op} {fmt_val(1)}←{slot[2]}"
+        elif op == "load":
+            if len(slot) == 3:
+                return f"{op} {fmt_val(1)}←mem[{fmt_val(2)}]"
+        elif op == "vload":
+            if len(slot) == 3:
+                return f"{op} {fmt_val(1)}←mem[{fmt_val(2)}..+7]"
+        elif op == "load_offset":
+            if len(slot) == 4:
+                return f"{op} {fmt_val(1)}+{slot[3]}←mem[{fmt_val(2)}+{slot[3]}]"
+
+        # Store operations
+        elif op == "store":
+            if len(slot) == 3:
+                return f"{op} mem[{fmt_val(1)}]←{fmt_val(2)}"
+        elif op == "vstore":
+            if len(slot) == 3:
+                return f"{op} mem[{fmt_val(1)}..+7]←{fmt_val(2)}"
+
+        # Flow operations
+        elif op == "pause":
+            return "pause"
+        elif op == "select":
+            if len(slot) == 5:
+                return f"{op} {fmt_val(1)}={fmt_val(2)}?{fmt_val(3)}:{fmt_val(4)}"
+
+        # Fallback: just show the operation name
+        return op
 
     def setup_trace(self):
         """
@@ -344,9 +418,31 @@ class Machine:
                     f'{{"name": "{val}", "cat": "op", "ph": "X", "pid": {len(self.cores) + core.id}, "tid": {BASE_ADDR_TID + addr}, "ts": {self.cycle}, "dur": 1 }},\n'
                 )
 
-    def trace_slot(self, core, slot, name, i):
+    def trace_slot(self, core, slot, name, i, logical_desc=None):
+        # Use logical description if available, otherwise fall back to format_slot_name
+        if logical_desc is not None:
+            formatted_name = logical_desc
+        else:
+            formatted_name = self.format_slot_name(slot)
+
+        # For ALU and VALU operations, extract batch_index from logical_desc to color by batch
+        # Perfetto colors by event name hash. We prefix with batch info to control coloring
+        # while keeping the full operation description visible
+        display_name = formatted_name
+        category = "op"
+        if name in ("alu", "valu") and logical_desc is not None:
+            # Extract batch_index from logical description
+            # Pattern matches: batch=X in strings like "val(batch=0,...)" or "+ val(batch=0,...)=..."
+            batch_match = re.search(r"batch=(\d+)", logical_desc)
+            if batch_match:
+                batch_index = int(batch_match.group(1))
+                # Prefix name with batch info - this makes Perfetto color by batch
+                # Format: "B0: + val(...)=..." so batch is the primary identifier
+                display_name = f"B{batch_index}: {formatted_name}"
+                category = f"batch_{batch_index}"
+
         self.trace.write(
-            f'{{"name": "{slot[0]}", "cat": "op", "ph": "X", "pid": {core.id}, "tid": {self.tids[(core.id, name, i)]}, "ts": {self.cycle}, "dur": 1, "args":{{"slot": "{str(slot)}", "named": "{str(self.rewrite_slot(slot))}" }} }},\n'
+            f'{{"name": "{display_name}", "cat": "{category}", "ph": "X", "pid": {core.id}, "tid": {self.tids[(core.id, name, i)]}, "ts": {self.cycle}, "dur": 1, "args":{{"slot": "{str(slot)}", "named": "{str(self.rewrite_slot(slot))}" }} }},\n'
         )
 
     def step(self, instr: Instruction, core):
@@ -362,6 +458,8 @@ class Machine:
         }
         self.scratch_write = {}
         self.mem_write = {}
+        # Extract logical descriptions if available
+        logical_descs = instr.get("_logical", {})
         for name, slots in instr.items():
             if name == "debug":
                 if not self.enable_debug:
@@ -380,13 +478,24 @@ class Machine:
                             f"{res} != {ref} for {keys} at pc={core.pc} loc={loc}"
                         )
                 continue
+            if name == "_logical":
+                continue  # Skip the logical descriptions dict itself
             assert len(slots) <= SLOT_LIMITS[name]
+            # Get logical descriptions for this engine if available
+            engine_logical = logical_descs.get(name, [])
             for i, slot in enumerate(slots):
                 if self.trace is not None:
-                    self.trace_slot(core, slot, name, i)
+                    # Use logical description if available, otherwise None
+                    logical_desc = (
+                        engine_logical[i] if i < len(engine_logical) else None
+                    )
+                    self.trace_slot(core, slot, name, i, logical_desc)
                 ENGINE_FNS[name](core, *slot)
         for addr, val in self.scratch_write.items():
             core.scratch[addr] = val
+            # Track the highest scratch address written to (0-indexed)
+            # If max address is addr, then addr+1 words are used
+            self.max_scratch_used = max(self.max_scratch_used, addr + 1)
         for addr, val in self.mem_write.items():
             self.mem[addr] = val
 
